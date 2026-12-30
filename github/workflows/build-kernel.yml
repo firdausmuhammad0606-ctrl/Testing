@@ -1,0 +1,94 @@
+name: Build kernel vayu (performa)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Pasang alat build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Ambil source dan compiler
+        run: |
+          git init -q kernel
+          cd kernel
+          git fetch -q --depth=1 https://github.com/AnymoreProject/android_kernel_vayu 4ff97102d4c5a650fcfd2b065760a6aeeb53087d
+          git checkout -q FETCH_HEAD
+          cd ..
+          git clone -q --depth=1 -b 15.0 https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git clang
+          git clone -q https://github.com/AnymoreProject/AnyKernel3 ak3
+          git -C ak3 checkout -q e76adfd
+
+      - name: Terapkan tweak performa
+        run: |
+          cat > tweak.py <<'PYEOF'
+          import sys, pathlib
+          root = pathlib.Path(sys.argv[1])
+
+          def sub(path, old, new):
+              p = root / path
+              s = p.read_text()
+              assert s.count(old) == 1, f"pola tidak cocok di {path}: {old!r}"
+              p.write_text(s.replace(old, new))
+
+          boost = "drivers/cpufreq/cpu-boost.c"
+          # Input boost aktif sejak boot: 80 ms saat layar disentuh
+          sub(boost, "static unsigned int input_boost_ms = 40;", "static unsigned int input_boost_ms = 80;")
+          sub(boost, "\t\ts->cpu = cpu;\n",
+              "\t\ts->cpu = cpu;\n"
+              "\t\t/* core kecil 0-3, core besar 4-6, core prime 7 tidak di-boost */\n"
+              "\t\tif (cpu < 4)\n\t\t\ts->input_boost_freq = 1209600;\n"
+              "\t\telse if (cpu < 7)\n\t\t\ts->input_boost_freq = 1056000;\n")
+          sub(boost, "\tcpufreq_register_notifier(&boost_adjust_nb, CPUFREQ_POLICY_NOTIFIER);\n",
+              "\tinput_boost_enabled = true;\n"
+              "\tcpufreq_register_notifier(&boost_adjust_nb, CPUFREQ_POLICY_NOTIFIER);\n")
+
+          gov = "kernel/sched/cpufreq_schedutil.c"
+          # Naik frekuensi sedikit lebih awal, turun sedikit lebih lambat
+          sub(gov, "#define DEFAULT_HISPEED_LOAD 90", "#define DEFAULT_HISPEED_LOAD 85")
+          sub(gov, "\ttunables->down_rate_limit_us =\n\t\t\t\tcpufreq_policy_transition_delay_us(policy);\n",
+              "\ttunables->down_rate_limit_us = max_t(unsigned int, 10000,\n\t\t\t\tcpufreq_policy_transition_delay_us(policy));\n")
+          print("tweak diterapkan")
+          PYEOF
+          python3 tweak.py kernel
+
+      - name: Kompilasi
+        run: |
+          export PATH="$PWD/clang/bin:$PATH"
+          cd kernel
+          build() {
+            make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld \
+              AR=llvm-ar NM=llvm-nm STRIP=llvm-strip OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+              CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- "$@"
+          }
+          set -o pipefail
+          { build vayu_defconfig && build && build dtb.img; } 2>&1 | tee ../build.log
+
+      - name: Kemas zip flashable
+        run: |
+          cd ak3
+          sed -i '/^# init.rc/,/^\. \$bin\/kyriepatch.sh;/c\. $bin/kyriepatch.sh;' anykernel.sh
+          sed -i 's/^dump_boot;.*/split_boot;/; s/^write_boot;.*/flash_boot;/' anykernel.sh
+          sed -i 's/^kernel.string=.*/kernel.string=Anymore + tweak performa (vayu)/' anykernel.sh
+          cp ../kernel/out/arch/arm64/boot/Image ../kernel/out/arch/arm64/boot/dtb.img .
+          mv dtb.img dtb
+          rm -rf .git README.md
+
+      - name: Unggah hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: vayu-perf-miui
+          path: ak3/
+
+      - name: Unggah log kalau gagal
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-error
+          path: build.log
